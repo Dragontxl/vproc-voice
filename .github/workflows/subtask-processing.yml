@@ -37,6 +37,17 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Free disk space
+        run: |
+          echo "Disk usage before cleanup:"
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/share/chromium /usr/share/swift /usr/lib/jvm \
+            /usr/local/grails /usr/local/.ghcup /usr/local/share/powershell /opt/az /opt/microsoft 2>/dev/null || true
+          docker system prune -af --volumes || true
+          echo "Disk usage after cleanup:"
+          df -h /
+
       - name: Configure Docker registry mirrors
         run: |
           sudo mkdir -p /etc/docker
@@ -54,7 +65,7 @@ jobs:
           tags: ai-video-processor-subtask
           load: true
           cache-from: type=gha,ref=ai-video-processor-subtask
-          cache-to: type=gha,ref=ai-video-processor-subtask,mode=max
+          cache-to: type=gha,ref=ai-video-processor-subtask,mode=min
 
       - name: Parse subtask data
         id: parse_subtask
