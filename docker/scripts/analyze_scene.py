@@ -854,6 +854,216 @@ def split_gemini_dialogues_by_words(result_json, words):
             log(f"split cross-shot dialogue [{key[0]}] '{key[1][:30]}' across shots {run}")
     return result_json
 
+def _norm_dialogue_text(t):
+    return re.sub(r'[\s\W_]+', '', str(t or ''), flags=re.UNICODE).lower()
+
+
+def reconcile_dialogues_with_whisper(result_json, words):
+    """以 whisper 词级时间戳作为台词位置/时长的唯一时间权威。
+
+    - 无 SRT 显式时间时：把 whisper 词按静音间隙聚成 utterance，按词边界把
+      Gemini 的整句台词切分到台词实际发声覆盖到的各个镜头，写入
+      start_time/end_time/audio_offset/audio_duration，并修正跨镜归属；
+    - 有 SRT 显式时间时：保留 SRT 时间，仅补 audio_offset/audio_duration；
+    - 没有可用 whisper 词时：回退为镜头起止范围。
+    """
+    storyboards = result_json.get('storyboards', []) or []
+    if not storyboards:
+        return result_json
+
+    def tc_seconds(v):
+        if v is None or v == '':
+            return 0.0
+        sec = parse_time_to_seconds(v)
+        return float(sec) if sec is not None else 0.0
+
+    shot_windows = []
+    for sb in storyboards:
+        ss = tc_seconds(sb.get('start_time', ''))
+        se = tc_seconds(sb.get('end_time', ''))
+        if se < ss:
+            se = ss
+        shot_windows.append((ss, se))
+
+    def stamp_timing(si, d, start_sec, end_sec):
+        ss, se = shot_windows[si]
+        s = max(ss, min(float(start_sec), se))
+        e = max(s, min(float(end_sec), se))
+        d['start_time'] = seconds_to_time_str(s)
+        d['end_time'] = seconds_to_time_str(e)
+        d['audio_offset'] = round(max(0.0, s - ss), 3)
+        d['audio_duration'] = round(max(0.0, e - s), 3)
+
+    has_explicit = any(
+        d.get('start_time') and d.get('end_time')
+        for sb in storyboards for d in (sb.get('dialogues') or [])
+    )
+
+    def fill_missing_timings():
+        for si, sb in enumerate(storyboards):
+            ss, se = shot_windows[si]
+            for d in (sb.get('dialogues') or []):
+                if d.get('start_time') and d.get('end_time'):
+                    stamp_timing(si, d, tc_seconds(d['start_time']), tc_seconds(d['end_time']))
+                else:
+                    stamp_timing(si, d, ss, se)
+            sb['dialogues'] = sorted(
+                sb.get('dialogues') or [],
+                key=lambda x: float(x.get('audio_offset') or 0.0),
+            )
+
+    if has_explicit or not words:
+        fill_missing_timings()
+        if not words:
+            log("reconcile_dialogues_with_whisper: no whisper words, using shot bounds")
+        return result_json
+
+    from difflib import SequenceMatcher
+
+    gap = float(os.environ.get('WHISPER_UTT_GAP_MS', '500')) / 1000.0
+    sorted_words = sorted(words, key=lambda x: x['start'])
+    utterances = []
+    cur = []
+    prev_end = None
+    for w in sorted_words:
+        if prev_end is not None and w['start'] - prev_end > gap:
+            if cur:
+                utterances.append(cur)
+            cur = []
+        cur.append(w)
+        prev_end = max(prev_end or 0.0, w['end'])
+    if cur:
+        utterances.append(cur)
+
+    def utt_text(utt):
+        return ''.join(str(w.get('w', '')) for w in utt)
+
+    # 收集去重后的台词（同一 (speaker, normalized_text) 视为同一句，可能被 Gemini 重复挂到多个镜头）
+    keys = []
+    seen = {}
+    for si, sb in enumerate(storyboards):
+        for d in (sb.get('dialogues') or []):
+            text = str(d.get('text') or '').strip()
+            if not text or text.lower() == 'null':
+                continue
+            ntext = _norm_dialogue_text(text)
+            if not ntext:
+                continue
+            key = (str(d.get('speaker') or ''), ntext)
+            if key not in seen:
+                seen[key] = {'shots': [], 'dialogue': d, 'text': text}
+                keys.append(key)
+            if si not in seen[key]['shots']:
+                seen[key]['shots'].append(si)
+
+    rebuilt = {si: list(sb.get('dialogues') or []) for si, sb in enumerate(storyboards)}
+
+    for key in keys:
+        info = seen[key]
+        text = info['text']
+        nkey = key[1]
+        spans = [shot_windows[si] for si in info['shots']]
+        lo = min(s for s, _ in spans)
+        hi = max(e for _, e in spans)
+
+        best = None
+        for utt in utterances:
+            u0 = min(w['start'] for w in utt)
+            u1 = max(w['end'] for w in utt)
+            if u1 <= lo - 0.25 or u0 >= hi + 0.25:
+                continue
+            ut = _norm_dialogue_text(utt_text(utt))
+            if not ut:
+                continue
+            sim = SequenceMatcher(None, nkey, ut).ratio()
+            ov = max(0.0, min(u1, hi) - max(u0, lo))
+            score = sim + 0.15 * min(1.0, ov / max(0.1, u1 - u0))
+            if best is None or score > best[0]:
+                best = (score, sim, utt)
+
+        if not best or best[1] < 0.4:
+            sim_val = best[1] if best else 0.0
+            log(f"  Whisper timing: no reliable match for [{key[0]}] '{text[:24]}' (sim={sim_val:.2f}), keep shot bounds")
+            continue
+
+        utt = best[2]
+        word_shots = []
+        for w in utt:
+            ws, we = float(w['start']), float(w['end'])
+            best_si, best_ov = None, 0.0
+            for si, (ss, se) in enumerate(shot_windows):
+                ov = min(we, se) - max(ws, ss)
+                if ov > best_ov:
+                    best_ov = ov
+                    best_si = si
+            if best_si is None:
+                mid = (ws + we) / 2.0
+                for si, (ss, se) in enumerate(shot_windows):
+                    if ss <= mid < se or (si == len(shot_windows) - 1 and mid >= ss):
+                        best_si = si
+                        break
+            word_shots.append(best_si)
+
+        frag_groups = []
+        for w, si in zip(utt, word_shots):
+            if si is None:
+                continue
+            if not frag_groups or frag_groups[-1][0] != si:
+                frag_groups.append([si, [w]])
+            else:
+                frag_groups[-1][1].append(w)
+
+        weights = [max(1, len(_norm_dialogue_text(w.get('w', '')))) for w in utt]
+        total_w = float(sum(weights)) or 1.0
+        text_len = len(text)
+        word_char_end = []
+        acc = 0.0
+        for wgt in weights:
+            acc += wgt
+            word_char_end.append(min(text_len, int(round(acc / total_w * text_len))))
+
+        for si in range(len(storyboards)):
+            rebuilt[si] = [
+                d for d in rebuilt[si]
+                if (str(d.get('speaker') or ''), _norm_dialogue_text(d.get('text') or '')) != key
+            ]
+
+        base_d = dict(info['dialogue'])
+        base_d.pop('start_time', None)
+        base_d.pop('end_time', None)
+        base_d.pop('audio_offset', None)
+        base_d.pop('audio_duration', None)
+
+        wi = 0
+        added = 0
+        used_shots = []
+        for si, wlist in frag_groups:
+            k = len(wlist)
+            c0 = word_char_end[wi - 1] if wi > 0 else 0
+            c1 = word_char_end[wi + k - 1] if (wi + k - 1) < len(word_char_end) else text_len
+            wi += k
+            frag = text[c0:c1].strip()
+            if not frag:
+                continue
+            f0 = float(wlist[0]['start'])
+            f1 = max(f0, float(wlist[-1]['end']))
+            d = dict(base_d)
+            d['text'] = frag
+            stamp_timing(si, d, f0, f1)
+            d['continues_from_prev'] = wi - k > 0
+            d['continues_next'] = wi < len(utt)
+            rebuilt[si].append(d)
+            used_shots.append(si)
+            added += 1
+
+        log(f"  Whisper timing: [{key[0]}] '{text[:24]}' -> {added} fragment(s) in shots {used_shots}")
+
+    for si, sb in enumerate(storyboards):
+        sb['dialogues'] = rebuilt[si]
+
+    fill_missing_timings()
+    return result_json
+
 def repair_json(text):
     """尝试修复常见的 JSON 格式错误"""
     import re
@@ -1252,16 +1462,17 @@ JSON格式如下：
         else:
             log("No SRT file found, keeping AI-extracted dialogues")
 
-        # 词级时间戳归属：用 faster-whisper 词级时间把跨镜重复的 Gemini 台词按真实发声时间切分到各镜头。
-        # 仅处理"相邻镜头出现相同 (speaker,text) 且 whisper 显示同一连续发声单元跨越切点"的情况，
-        # 真实重复（两次独立发声）不合并；文本/说话人仍以 Gemini 为准。
-        log("Transcribing video words for dialogue attribution...")
+        # 词级时间戳对齐：whisper 是台词位置与时长的唯一时间权威。
+        # 文本/说话人保持 Gemini（或 SRT）结果，按 whisper 词边界把跨镜台词切分到各镜头，
+        # 并为每句写入相对镜头的 audio_offset / audio_duration。
+        log("Transcribing video words for dialogue timing...")
         whisper_words = transcribe_words(video_local_path)
         if whisper_words:
-            log("Splitting cross-shot Gemini dialogues by whisper word timestamps...")
-            result_json = split_gemini_dialogues_by_words(result_json, whisper_words)
+            log("Aligning dialogues to whisper word timestamps...")
+            result_json = reconcile_dialogues_with_whisper(result_json, whisper_words)
         else:
-            log("No whisper words available, skipping cross-shot dialogue split")
+            log("No whisper words available, falling back to shot bounds for dialogue timing")
+            result_json = reconcile_dialogues_with_whisper(result_json, [])
 
         log("Assigning deterministic TTS voices...")
         result_json = ensure_tts_voice_fields(result_json)

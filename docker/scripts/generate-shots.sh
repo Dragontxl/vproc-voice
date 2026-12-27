@@ -250,7 +250,8 @@ TTS_VOICE_POOL_FEMALE = (
 TTS_NARRATOR_VOICE = os.environ.get('TTS_NARRATOR_VOICE', 'zh-CN-YunyangNeural')
 TTS_FALLBACK_VOICE = os.environ.get('TTS_DEFAULT_VOICE', 'zh-CN-YunxiNeural')
 TTS_GAP_SECONDS = float(os.environ.get('TTS_GAP_SECONDS', '0.12'))
-TTS_CACHE_VERSION = 'v1'
+TTS_CACHE_VERSION = 'v2'
+TTS_MAX_SPEEDUP = float(os.environ.get('TTS_MAX_SPEEDUP', '1.25'))
 TTS_SAMPLE_RATE = 48000
 TTS_CHANNELS = 2
 TTS_SAMPLE_WIDTH = 2
@@ -347,11 +348,12 @@ def resolve_tts_params(dialogue, char=None):
         volume = '+0%'
     return f"{rate_pct:+.0f}%", f"{pitch_hz:+.0f}Hz", volume
 
-def _tts_cache_key(specs, target_duration):
+def _tts_cache_key(specs, shot_duration):
     payload = {
         'version': TTS_CACHE_VERSION,
-        'target_duration': round(float(target_duration), 3),
+        'shot_duration': round(float(shot_duration), 3),
         'gap': round(TTS_GAP_SECONDS, 3),
+        'max_speedup': round(TTS_MAX_SPEEDUP, 3),
         'lines': [
             {
                 'text': s.get('text', ''),
@@ -359,6 +361,8 @@ def _tts_cache_key(specs, target_duration):
                 'rate': s.get('rate', '+0%'),
                 'pitch': s.get('pitch', '+0Hz'),
                 'volume': s.get('volume', '+0%'),
+                'offset': round(float(s.get('offset') or 0.0), 3),
+                'duration': round(float(s.get('duration') or 0.0), 3),
             }
             for s in specs
         ],
@@ -399,92 +403,142 @@ def _wav_duration(path):
     with wave.open(path, 'rb') as w:
         return w.getnframes() / float(w.getframerate() or TTS_SAMPLE_RATE)
 
-def _concat_wavs(parts, out_path, gap_seconds):
-    with wave.open(out_path, 'wb') as dst:
-        dst.setnchannels(TTS_CHANNELS)
-        dst.setsampwidth(TTS_SAMPLE_WIDTH)
-        dst.setframerate(TTS_SAMPLE_RATE)
-        silence = b'\x00' * int(TTS_SAMPLE_RATE * TTS_CHANNELS * TTS_SAMPLE_WIDTH * max(0.0, gap_seconds))
-        for i, part in enumerate(parts):
-            with wave.open(part, 'rb') as src:
-                if src.getnchannels() != TTS_CHANNELS or src.getsampwidth() != TTS_SAMPLE_WIDTH or src.getframerate() != TTS_SAMPLE_RATE:
-                    raise RuntimeError(f"unexpected wav format for {part}")
-                dst.writeframes(src.readframes(src.getnframes()))
-            if i < len(parts) - 1 and silence:
-                dst.writeframes(silence)
-
-def _synth_shot_wav(specs, work_dir, tag, rate_offset=0.0):
-    parts = []
-    for i, spec in enumerate(specs):
-        base_rate = _parse_percent(spec.get('rate')) or 0.0
-        rate_pct = _clamp_num(base_rate + rate_offset, -50.0, 150.0)
-        rate_str = f"{rate_pct:+.0f}%"
-        mp3_path = os.path.join(work_dir, f'{tag}_{i}.mp3')
-        wav_path = os.path.join(work_dir, f'{tag}_{i}.wav')
-        if not _edge_save(spec.get('text', ''), spec.get('voice') or TTS_FALLBACK_VOICE, rate_str, spec.get('pitch') or '+0Hz', spec.get('volume') or '+0%', mp3_path):
-            return None, None
-        r = _tts_run(['ffmpeg', '-y', '-v', 'error', '-i', mp3_path, '-ar', str(TTS_SAMPLE_RATE), '-ac', str(TTS_CHANNELS), '-c:a', 'pcm_s16le', wav_path])
-        if not r or r.returncode != 0 or not os.path.exists(wav_path) or os.path.getsize(wav_path) <= 44:
-            print(f"  TTS error: ffmpeg convert failed for line {i}: {(r.stderr if r else '')[:240]}")
-            return None, None
-        parts.append(wav_path)
-    combined = os.path.join(work_dir, f'{tag}_combined.wav')
-    try:
-        _concat_wavs(parts, combined, TTS_GAP_SECONDS)
-        return combined, _wav_duration(combined)
-    except Exception as e:
-        print(f"  TTS error: concat failed: {e}")
-        return None, None
-
-def _fit_wav_to_duration(src, out_path, target_duration, atempo_factor=1.0):
+def _atempo_chain(factor):
+    """把任意倍率拆成 ffmpeg atempo 支持的 0.5-2.0 链。"""
+    factor = float(factor or 1.0)
+    if abs(factor - 1.0) <= 0.005:
+        return []
+    remaining = max(0.25, min(8.0, factor))
     filters = []
-    remaining = float(atempo_factor or 1.0)
-    if abs(remaining - 1.0) > 0.005:
-        remaining = max(0.25, remaining)
-        while remaining > 2.0:
-            filters.append('atempo=2.0')
-            remaining /= 2.0
-        while remaining < 0.5:
-            filters.append('atempo=0.5')
-            remaining /= 0.5
-        filters.append(f'atempo={remaining:.6f}')
-    target = _clamp_num(target_duration, 1.0, 10.0)
-    filters.extend(['apad', f'atrim=start=0:end={target:.3f}', 'asetpts=N/SR/TB'])
-    cmd = [
-        'ffmpeg', '-y', '-v', 'error', '-i', src,
-        '-af', ','.join(filters),
-        '-ar', str(TTS_SAMPLE_RATE), '-ac', str(TTS_CHANNELS), '-c:a', 'pcm_s16le',
-        '-t', f'{target:.3f}', out_path,
-    ]
+    while remaining > 2.0:
+        filters.append('atempo=2.0')
+        remaining /= 2.0
+    while remaining < 0.5:
+        filters.append('atempo=0.5')
+        remaining /= 0.5
+    filters.append(f'atempo={remaining:.6f}')
+    return filters
+
+def _synth_line_wav(text, voice, rate, pitch, volume, out_path, tag='line'):
+    """合成单句为 48kHz 双声道 PCM WAV。"""
+    if edge_tts is None:
+        print("  TTS error: edge_tts is not installed")
+        return False
+    mp3_path = out_path + '.mp3'
+    try:
+        ok = _edge_save(text, voice or TTS_FALLBACK_VOICE, rate or '+0%', pitch or '+0Hz', volume or '+0%', mp3_path)
+        if not ok:
+            return False
+        r = _tts_run(['ffmpeg', '-nostdin', '-y', '-v', 'error', '-i', mp3_path,
+                      '-ar', str(TTS_SAMPLE_RATE), '-ac', str(TTS_CHANNELS),
+                      '-c:a', 'pcm_s16le', out_path])
+        if not r or r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 44:
+            print(f"  TTS error: ffmpeg convert failed ({tag}): {(r.stderr if r else '')[:240]}")
+            return False
+        return True
+    finally:
+        try:
+            if os.path.exists(mp3_path):
+                os.remove(mp3_path)
+        except OSError:
+            pass
+
+def _tempo_wav(src, out_path, speedup=1.0):
+    """对单句 WAV 做 atempo 变速（不改变音高），输出 48kHz 双声道 PCM WAV。"""
+    filters = _atempo_chain(speedup)
+    cmd = ['ffmpeg', '-nostdin', '-y', '-v', 'error', '-i', src]
+    if filters:
+        cmd += ['-af', ','.join(filters)]
+    cmd += ['-ar', str(TTS_SAMPLE_RATE), '-ac', str(TTS_CHANNELS), '-c:a', 'pcm_s16le', out_path]
     r = _tts_run(cmd)
     if not r or r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 44:
-        print(f"  TTS error: ffmpeg fit failed: {(r.stderr if r else '')[:300]}")
+        print(f"  TTS error: ffmpeg tempo failed: {(r.stderr if r else '')[:240]}")
         return False
     return True
 
-def build_tts_audio(shot_index, specs, target_duration, tag):
-    """合成/读取缓存，返回与镜头时长相匹配的 48kHz 双声道 WAV 本地路径。"""
+def _trim_wav(src, out_path, max_duration):
+    """把句子裁剪到不超过 max_duration 秒（不补静音）。"""
+    cmd = ['ffmpeg', '-nostdin', '-y', '-v', 'error', '-i', src,
+           '-af', f'atrim=start=0:end={max(0.05, float(max_duration)):.3f},asetpts=N/SR/TB',
+           '-ar', str(TTS_SAMPLE_RATE), '-ac', str(TTS_CHANNELS), '-c:a', 'pcm_s16le', out_path]
+    r = _tts_run(cmd)
+    if not r or r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 44:
+        print(f"  TTS error: ffmpeg trim failed: {(r.stderr if r else '')[:240]}")
+        return False
+    return True
+
+def _build_shot_track(items, out_path, shot_duration):
+    """把若干 (wav_path, offset_sec) 按偏移混入一条与镜头等长的 48kHz 双声道 WAV。"""
+    target = max(0.05, float(shot_duration))
+    items = [(p, max(0.0, float(off))) for p, off in items if p and os.path.exists(p)]
+    if not items:
+        return False
+    cmd = ['ffmpeg', '-nostdin', '-y', '-v', 'error']
+    for p, _ in items:
+        cmd += ['-i', p]
+    if len(items) == 1:
+        _, off = items[0]
+        ms = int(round(off * 1000))
+        chain = []
+        if ms > 0:
+            chain.append(f'adelay={ms}|{ms}')
+        chain += ['apad', f'atrim=start=0:end={target:.3f}', 'asetpts=N/SR/TB']
+        cmd += ['-filter_complex', f'[0:a]{",".join(chain)}[out]']
+    else:
+        parts, labels = [], []
+        for i, (_, off) in enumerate(items):
+            ms = int(round(off * 1000))
+            delay = f'adelay={ms}|{ms}' if ms > 0 else 'anull'
+            parts.append(f'[{i}:a]{delay}[a{i}]')
+            labels.append(f'[a{i}]')
+        parts.append(
+            f"{''.join(labels)}amix=inputs={len(items)}:duration=longest:normalize=0,"
+            f'apad,atrim=start=0:end={target:.3f},asetpts=N/SR/TB[out]'
+        )
+        cmd += ['-filter_complex', ';'.join(parts)]
+    cmd += ['-map', '[out]', '-ar', str(TTS_SAMPLE_RATE), '-ac', str(TTS_CHANNELS),
+            '-c:a', 'pcm_s16le', '-t', f'{target:.3f}', out_path]
+    r = _tts_run(cmd)
+    if not r or r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 44:
+        print(f"  TTS error: ffmpeg track build failed: {(r.stderr if r else '')[:300]}")
+        return False
+    return True
+
+def build_tts_audio(shot_index, specs, shot_duration, tag):
+    """按 whisper 时间戳确定的 offset/duration 合成台词，返回与镜头等长的 48kHz 双声道 WAV。
+
+    - offset 为台词在镜头内的起始偏移；duration 为该句在镜头内的可用时长；
+    - 语速适配总上限 TTS_MAX_SPEEDUP（先 edge-tts rate，再少量 atempo），禁止硬压到 2 倍速；
+    - 只有在上限内仍放不下时才截断并打印 warning。
+    """
     if not specs:
         return None
     if not TTS_ENABLED:
         print(f"  Shot {shot_index}: TTS_ENABLED=false, skip TTS audio ({tag})")
         return None
+    # 至少补到 1.0s 以匹配 HF 最短生成时长（多出的部分只是尾部静音，COMPOSE 会按原镜头时长裁剪）
+    target = _clamp_num(max(float(shot_duration or 0.0), 1.0), 1.0, 10.0)
     clean = []
     for s in specs:
         text = str(s.get('text') or '').strip()
         if not text or text.lower() == 'null':
             continue
+        off = _clamp_num(float(s.get('offset') or 0.0), 0.0, max(0.0, target - 0.05))
+        dur = max(0.0, float(s.get('duration') or 0.0))
         clean.append({
             'text': text,
             'voice': s.get('voice') or TTS_FALLBACK_VOICE,
             'rate': s.get('rate') or '+0%',
             'pitch': s.get('pitch') or '+0Hz',
             'volume': s.get('volume') or '+0%',
+            'offset': off,
+            'duration': dur,
+            'speaker': s.get('speaker') or '',
         })
     if not clean:
         return None
 
-    target = _clamp_num(target_duration, 1.0, 10.0)
+    clean.sort(key=lambda x: x['offset'])
     cache_key = _tts_cache_key(clean, target)
     cache_dir = './tts-cache'
     os.makedirs(cache_dir, exist_ok=True)
@@ -510,31 +564,67 @@ def build_tts_audio(shot_index, specs, target_duration, tag):
 
     work_dir = tempfile.mkdtemp(prefix=f'tts_{tag}_')
     try:
-        print(f"  Shot {shot_index}: synthesizing TTS ({tag}, {len(clean)} line(s), target={target:.3f}s)")
-        best, dur = _synth_shot_wav(clean, work_dir, 'base', 0.0)
-        if not best:
-            return None
-        print(f"  Shot {shot_index}: TTS initial duration {dur:.3f}s (target {target:.3f}s)")
+        print(f"  Shot {shot_index}: synthesizing TTS ({tag}, {len(clean)} line(s), shot={target:.3f}s, max_speedup={TTS_MAX_SPEEDUP:.2f}x)")
+        items = []
+        for i, spec in enumerate(clean):
+            offset = spec['offset']
+            next_off = clean[i + 1]['offset'] if i + 1 < len(clean) else target
+            available = max(0.05, min(target, next_off) - offset)
+            desired = spec['duration'] if spec['duration'] > 0 else available
+            slot = _clamp_num(min(desired, available), 0.05, max(0.05, target - offset))
 
-        # 按镜头时长自适应语速：过长则加速重合成，过短且差距较大则适度放慢
-        if dur > target * 1.01:
-            extra = _clamp_num((dur / target - 1.0) * 100.0, 5.0, 80.0)
-            faster, dur2 = _synth_shot_wav(clean, work_dir, 'fast', extra)
-            if faster and dur2:
-                best, dur = faster, dur2
-                print(f"  Shot {shot_index}: TTS accelerated (+{extra:.0f}% rate) -> {dur:.3f}s")
-        elif dur < target * 0.8 and (target - dur) > 0.35:
-            slower = _clamp_num((dur / target - 1.0) * 100.0, -35.0, -5.0)
-            slower_wav, dur2 = _synth_shot_wav(clean, work_dir, 'slow', slower)
-            if slower_wav and dur2:
-                best, dur = slower_wav, dur2
-                print(f"  Shot {shot_index}: TTS slowed ({slower:.0f}% rate) -> {dur:.3f}s")
+            base_path = os.path.join(work_dir, f'line_{i}_base.wav')
+            if not _synth_line_wav(spec['text'], spec['voice'], spec['rate'], spec['pitch'], spec['volume'], base_path, f'line_{i}'):
+                print(f"  Shot {shot_index}: TTS synthesis failed for line {i} ({spec['speaker']}: {spec['text'][:20]})")
+                return None
+            natural_dur = _wav_duration(base_path)
+            line_path = base_path
+            line_dur = natural_dur
+            rate_used = spec['rate']
+            edge_speed = 1.0
+            atempo_used = 1.0
 
-        atempo = 1.0
-        if dur > target * 1.005:
-            atempo = _clamp_num(dur / target, 1.0, 4.0)
+            if natural_dur > slot * 1.005 and TTS_MAX_SPEEDUP > 1.0:
+                needed = natural_dur / slot
+                allowed = min(needed, TTS_MAX_SPEEDUP)
+                base_rate = _parse_percent(spec['rate']) or 0.0
+                extra_pct = (allowed - 1.0) * 100.0
+                new_rate_pct = _clamp_num(base_rate + extra_pct, -50.0, 150.0)
+                if new_rate_pct > base_rate + 0.5:
+                    rate_used = f"{new_rate_pct:+.0f}%"
+                    fast_path = os.path.join(work_dir, f'line_{i}_fast.wav')
+                    if _synth_line_wav(spec['text'], spec['voice'], rate_used, spec['pitch'], spec['volume'], fast_path, f'line_{i}_fast'):
+                        fast_dur = _wav_duration(fast_path)
+                        if fast_dur > 0 and fast_dur < natural_dur:
+                            line_path, line_dur = fast_path, fast_dur
+                            edge_speed = natural_dur / fast_dur
+                            print(f"  Shot {shot_index}: line {i} [{spec['speaker']}] natural={natural_dur:.3f}s slot={slot:.3f}s rate {spec['rate']}->{rate_used} -> {line_dur:.3f}s")
+
+                # 剩余额度用 atempo 补齐，但总倍速不超过 TTS_MAX_SPEEDUP
+                if line_dur > slot * 1.005:
+                    max_atempo = max(1.0, TTS_MAX_SPEEDUP / max(edge_speed, 0.01))
+                    atempo_used = min(line_dur / slot, max_atempo)
+                    if atempo_used > 1.005:
+                        tempo_path = os.path.join(work_dir, f'line_{i}_tempo.wav')
+                        if _tempo_wav(line_path, tempo_path, atempo_used):
+                            line_path = tempo_path
+                            line_dur = _wav_duration(tempo_path)
+                            print(f"  Shot {shot_index}: line {i} [{spec['speaker']}] atempo={atempo_used:.3f}x -> {line_dur:.3f}s")
+
+            if line_dur > slot * 1.005:
+                # 到达语速上限仍超长：截断到本句可用时长（最坏情况才会发生）
+                trim_path = os.path.join(work_dir, f'line_{i}_trim.wav')
+                if _trim_wav(line_path, trim_path, slot):
+                    line_path = trim_path
+                    line_dur = _wav_duration(line_path)
+                print(f"  WARNING: Shot {shot_index} line {i} [{spec['speaker']}] '{spec['text'][:20]}' still {line_dur:.3f}s > slot {slot:.3f}s after speedup cap {TTS_MAX_SPEEDUP:.2f}x; trimmed to slot")
+            else:
+                print(f"  Shot {shot_index}: line {i} [{spec['speaker']}] '{spec['text'][:20]}' natural={natural_dur:.3f}s final={line_dur:.3f}s offset={offset:.3f}s slot={slot:.3f}s")
+
+            items.append((line_path, offset))
+
         final_tmp = os.path.join(work_dir, 'final.wav')
-        if not _fit_wav_to_duration(best, final_tmp, target, atempo):
+        if not _build_shot_track(items, final_tmp, target):
             return None
         shutil.copyfile(final_tmp, local_cache)
         final_dur = _wav_duration(local_cache)
@@ -547,6 +637,37 @@ def build_tts_audio(shot_index, specs, target_duration, tag):
         return local_cache
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def publish_shot_tts(shot_index, wav_path):
+    """把镜头最终 TTS 音轨发布到 R2 ${TASK_ID}/tts_audio/shot_{i}.wav，供 COMPOSE 使用；无台词则清掉旧文件。"""
+    bucket = os.environ.get('R2_BUCKET_NAME', '')
+    endpoint = os.environ.get('R2_ENDPOINT_URL', '')
+    local_dir = './tts_audio'
+    os.makedirs(local_dir, exist_ok=True)
+    local_target = os.path.join(local_dir, f'shot_{shot_index}.wav')
+    if wav_path and os.path.exists(wav_path) and os.path.getsize(wav_path) > 44:
+        if os.path.abspath(wav_path) != os.path.abspath(local_target):
+            shutil.copyfile(wav_path, local_target)
+        if bucket and endpoint:
+            key = f's3://{bucket}/{task_id}/tts_audio/shot_{shot_index}.wav'
+            for attempt in range(1, 4):
+                r = _tts_run(['aws', 's3', 'cp', local_target, key, '--endpoint-url', endpoint])
+                if r and r.returncode == 0:
+                    print(f"  Shot {shot_index}: Published TTS audio to R2 ({task_id}/tts_audio/shot_{shot_index}.wav)")
+                    return True
+                print(f"  Shot {shot_index}: TTS audio upload attempt {attempt}/3 failed: {(r.stderr if r else '')[:200]}")
+                time.sleep(3)
+            return False
+        return True
+    try:
+        if os.path.exists(local_target):
+            os.remove(local_target)
+    except OSError:
+        pass
+    if bucket and endpoint:
+        _tts_run(['aws', 's3', 'rm', f's3://{bucket}/{task_id}/tts_audio/shot_{shot_index}.wav', '--endpoint-url', endpoint])
+    return True
 
 
 token_locks = [threading.Lock() for _ in hf_tokens]
@@ -935,8 +1056,8 @@ def process_shot(shot_index):
                 off_screen = True
         return speaker_name, text, off_screen
 
-    # 音频驱动：只收集 TTS 合成参数，台词原文不再进入视频提示词。
-    on_specs, all_specs = [], []
+    # 音频驱动：只收集 TTS 合成参数（含 whisper 确定的镜头内偏移/时长），台词原文不再进入视频提示词。
+    all_specs = []
     if dialogues and isinstance(dialogues, list):
         for d in dialogues:
             res = resolve_line(d)
@@ -953,6 +1074,27 @@ def process_shot(shot_index):
             if char is None and str(d.get('speaker') or '').upper() == 'NARRATOR':
                 role_id = 'NARRATOR'
             rate_str, pitch_str, volume_str = resolve_tts_params(d, char)
+
+            # 台词在本镜头内的起始偏移与可用时长：优先使用分析阶段按 whisper 写入的字段
+            off = d.get('audio_offset')
+            dur = d.get('audio_duration')
+            if off is None:
+                st = d.get('start_time')
+                try:
+                    off = (parse_time(st) - start_sec) if st else 0.0
+                except Exception:
+                    off = 0.0
+            if dur is None or float(dur) <= 0:
+                st, et = d.get('start_time'), d.get('end_time')
+                try:
+                    dur = (parse_time(et) - parse_time(st)) if (st and et) else 0.0
+                except Exception:
+                    dur = 0.0
+                if dur <= 0:
+                    dur = max(0.05, duration - float(off))
+            off = max(0.0, min(float(off), max(0.0, duration - 0.05)))
+            dur = max(0.05, float(dur))
+
             spec = {
                 'text': text,
                 'voice': pick_tts_voice(role_id or speaker_name, char),
@@ -960,11 +1102,11 @@ def process_shot(shot_index):
                 'pitch': pitch_str,
                 'volume': volume_str,
                 'speaker': speaker_name,
+                'offset': off,
+                'duration': dur,
             }
             all_specs.append(spec)
-            if not off_screen:
-                on_specs.append(spec)
-            print(f"    {speaker_name}: {'画外音' if off_screen else '画面内'} [tts voice={spec['voice']} rate={rate_str} pitch={pitch_str}]")
+            print(f"    {speaker_name}: {'画外音' if off_screen else '画面内'} [tts voice={spec['voice']} rate={rate_str} pitch={pitch_str} offset={off:.3f}s duration={dur:.3f}s]")
 
     def build_main_prompt(has_audio):
         if has_audio:
@@ -981,35 +1123,43 @@ def process_shot(shot_index):
 
     token_index = shot_index % len(hf_tokens)
     output_fps = int(os.environ.get('OUTPUT_FPS', 24))
+    output_path = f"{task_id}/generated_shots/shot_{shot_index}.mp4"
 
     print(f"Shot {shot_index}: Starting with HF token index {token_index}")
     print(f"Shot {shot_index}: Duration: {duration:.3f}s, Target frames: {int(duration * output_fps)}")
 
     notify_subtask_python("update", shot_index, "PROCESSING")
 
+    # 音轨时长以原镜头真实时长为准（不再强制至少 1 秒）
+    target_tts_duration = max(0.05, min(10.0, float(duration or 0.05)))
+
+    # TTS 先行生成并发布到 R2：即使复用旧生成视频，也要按当前 whisper 时间戳重建音轨
+    audio_track = build_tts_audio(shot_index, all_specs, target_tts_duration, 'shot') if all_specs else None
+    if all_specs and not audio_track:
+        print(f"Error: Failed to generate TTS audio for shot {shot_index}")
+        notify_subtask_python("update", shot_index, "FAILED", "", "TTS audio generation failed")
+        return (shot_index, False)
+    if not publish_shot_tts(shot_index, audio_track):
+        print(f"Error: Failed to publish TTS audio for shot {shot_index}")
+        notify_subtask_python("update", shot_index, "FAILED", "", "TTS audio publish failed")
+        return (shot_index, False)
+
     reuse_existing = os.environ.get('REUSE_EXISTING_SHOTS', 'true').lower() != 'false'
     existing_gen = f'./generated_shots/shot_{shot_index}.mp4'
-    existing_vo = f'./voice-over/shot_{shot_index}.mp4'
 
     if reuse_existing and os.path.exists(existing_gen) and os.path.getsize(existing_gen) > 0:
-        have_vo = (not use_source_audio) or (os.path.exists(existing_vo) and os.path.getsize(existing_vo) > 0)
-        if have_vo:
-            # 本地文件是从 R2 sync 下来的，先确认 R2 上确实存在，存在就直接复用，不回传
-            gen_in_r2 = exists_in_r2(shot_index, 'generated_shots')
-            vo_in_r2 = (not use_source_audio) or exists_in_r2(shot_index, 'voice-over')
-            if gen_in_r2 and vo_in_r2:
-                print(f"Shot {shot_index}: Reusing existing generated video (already in R2, no re-upload), skipping regeneration")
-                notify_subtask_python("update", shot_index, "COMPLETED", f"{task_id}/generated_shots/shot_{shot_index}.mp4")
-                return (shot_index, True)
+        # 本地文件是从 R2 sync 下来的，先确认 R2 上确实存在，存在就直接复用，不回传
+        if exists_in_r2(shot_index, 'generated_shots'):
+            print(f"Shot {shot_index}: Reusing existing generated video (already in R2, no re-upload), skipping regeneration")
+            notify_subtask_python("update", shot_index, "COMPLETED", output_path)
+            return (shot_index, True)
 
-            # 本地有文件但 R2 缺（上一轮上传失败/被中断），补传后再复用
-            print(f"Shot {shot_index}: Local copy exists but missing in R2 (gen={gen_in_r2}, voice-over={vo_in_r2}), re-uploading")
-            if use_source_audio and not vo_in_r2:
-                upload_to_r2(existing_vo, shot_index, 'voice-over')
-            if gen_in_r2 or upload_to_r2(existing_gen, shot_index, 'generated_shots'):
-                print(f"Shot {shot_index}: Reusing existing generated video (re-upload done), skipping regeneration")
-                notify_subtask_python("update", shot_index, "COMPLETED", f"{task_id}/generated_shots/shot_{shot_index}.mp4")
-                return (shot_index, True)
+        # 本地有文件但 R2 缺（上一轮上传失败/被中断），补传后再复用
+        print(f"Shot {shot_index}: Local copy exists but missing in R2, re-uploading")
+        if upload_to_r2(existing_gen, shot_index, 'generated_shots'):
+            print(f"Shot {shot_index}: Reusing existing generated video (re-upload done), skipping regeneration")
+            notify_subtask_python("update", shot_index, "COMPLETED", output_path)
+            return (shot_index, True)
 
     def gen_and_save(prompt_text, subdir, audio_path=None):
         generated_path = generate_video(token_index, [first_frame_url, last_frame_url], prompt_text, shot_index, duration, output_fps, input_audio=audio_path)
@@ -1028,39 +1178,22 @@ def process_shot(shot_index):
             return False
         return True
 
-    output_path = f"{task_id}/generated_shots/shot_{shot_index}.mp4"
-
-    target_tts_duration = max(1.0, min(10.0, float(duration or 1.0)))
-
     if use_source_audio:
-        # 画外音镜头：两遍生成——pass1 用全部台词 TTS 音频驱动取音轨，pass2 无音频、闭口无口型取画面
-        print(f"Shot {shot_index}: 画外音镜头，两遍生成（pass1=TTS音频+音轨, pass2=无音频无口型画面）")
-        audio_all = build_tts_audio(shot_index, all_specs, target_tts_duration, 'all') if all_specs else None
-        if all_specs and not audio_all:
-            notify_subtask_python("update", shot_index, "FAILED", "", "pass1 TTS audio generation failed")
+        # 画外音镜头：说话人不在画面内，单遍无音频生成闭口画面，成片音轨由 COMPOSE 叠加 TTS
+        print(f"Shot {shot_index}: 画外音镜头，单遍无音频生成画面，成片音轨由 COMPOSE 叠加 TTS")
+        main_prompt = build_main_prompt(False)
+        print(f"=== Shot {shot_index} Full Prompt (voice-over, no input audio) ==="); print(main_prompt); print(f"=== End Shot {shot_index} Prompt ===")
+        if not gen_and_save(main_prompt, 'generated_shots', audio_path=None):
+            print(f"Error: Failed to generate shot {shot_index}")
+            notify_subtask_python("update", shot_index, "FAILED", "", "Failed to generate video")
             return (shot_index, False)
-        p1 = build_main_prompt(bool(audio_all))
-        print(f"=== Shot {shot_index} Pass1(voice) Prompt ==="); print(p1); print(f"=== End Pass1 ===")
-        if not gen_and_save(p1, 'voice-over', audio_path=audio_all):
-            notify_subtask_python("update", shot_index, "FAILED", "", "pass1(voice) generation failed")
-            return (shot_index, False)
-        p2 = build_main_prompt(False)
-        print(f"=== Shot {shot_index} Pass2(video) Prompt ==="); print(p2); print(f"=== End Pass2 ===")
-        if not gen_and_save(p2, 'generated_shots', audio_path=None):
-            notify_subtask_python("update", shot_index, "FAILED", "", "pass2(video) generation failed")
-            return (shot_index, False)
-        print(f"Successfully generated shot {shot_index} (voice-over two-pass)")
+        print(f"Successfully generated shot {shot_index} (voice-over single-pass)")
         notify_subtask_python("update", shot_index, "COMPLETED", output_path)
         return (shot_index, True)
     else:
-        audio_on = build_tts_audio(shot_index, on_specs, target_tts_duration, 'on') if on_specs else None
-        if on_specs and not audio_on:
-            print(f"Error: Failed to generate TTS audio for shot {shot_index}")
-            notify_subtask_python("update", shot_index, "FAILED", "", "TTS audio generation failed")
-            return (shot_index, False)
-        main_prompt = build_main_prompt(bool(audio_on))
+        main_prompt = build_main_prompt(bool(audio_track))
         print(f"=== Shot {shot_index} Full Prompt ==="); print(main_prompt); print(f"=== End Shot {shot_index} Prompt ===")
-        if not gen_and_save(main_prompt, 'generated_shots', audio_path=audio_on):
+        if not gen_and_save(main_prompt, 'generated_shots', audio_path=audio_track):
             print(f"Error: Failed to generate shot {shot_index}")
             notify_subtask_python("update", shot_index, "FAILED", "", "Failed to generate video")
             return (shot_index, False)
