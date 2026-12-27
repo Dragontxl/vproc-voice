@@ -1,0 +1,17 @@
+scenedetect
+av
+opencv-python-headless
+numpy
+torch
+torchvision
+insightface
+Pillow
+httpx
+pydantic
+requests
+google-generativeai
+scikit-learn
+faster-whisper
+gradio_client==2.7.2
+huggingface-hub>=1.16.0,<2.0
+edge-tts==7.4.3

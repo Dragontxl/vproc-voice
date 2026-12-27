@@ -1,0 +1,63 @@
+name = "vproc-voice-worker"
+main = "src/index.ts"
+compatibility_date = "2024-05-29"
+compatibility_flags = ["nodejs_compat"]
+
+[env.production]
+name = "vproc-voice-worker"
+main = "src/index.ts"
+
+[env.production.vars]
+ENVIRONMENT = "production"
+GITHUB_REPO_OWNER = "Dragontxl"
+GITHUB_REPO_NAME = "vproc-voice"
+FRONTEND_URL = "https://vprocvoice.ygtxl.dpdns.org"
+ADMIN_URL = "https://vprocvoice.ygtxl.dpdns.org"
+R2_PUBLIC_URL = "https://vprocvoicebucket.ygtxl.dpdns.org"
+CLOUDFLARE_ZONE_ID = "a591cd553ec34768475ee2010d4cd7ab"
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "vproc-voice-db"
+database_id = "ded5b692-49e6-4af5-a359-bf61de904908"
+
+[[env.production.r2_buckets]]
+binding = "R2"
+bucket_name = "vproc-voice-bucket"
+
+[[env.production.kv_namespaces]]
+binding = "KV"
+id = "70528d79e5cc44c9b9d4f5e19ff6359e"
+
+[env.production.triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+ENVIRONMENT = "production"
+GITHUB_REPO_OWNER = "Dragontxl"
+GITHUB_REPO_NAME = "vproc-voice"
+FRONTEND_URL = "https://vprocvoice.ygtxl.dpdns.org"
+ADMIN_URL = "https://vprocvoice.ygtxl.dpdns.org"
+R2_PUBLIC_URL = "https://vprocvoicebucket.ygtxl.dpdns.org"
+CLOUDFLARE_ZONE_ID = "a591cd553ec34768475ee2010d4cd7ab"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "vproc-voice-db"
+database_id = "ded5b692-49e6-4af5-a359-bf61de904908"
+
+[[r2_buckets]]
+binding = "R2"
+bucket_name = "vproc-voice-bucket"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "70528d79e5cc44c9b9d4f5e19ff6359e"
+
+[[routes]]
+pattern = "api.vprocvoice.ygtxl.dpdns.org"
+zone_name = "ygtxl.dpdns.org"
+custom_domain = true
+
+[triggers]
+crons = ["*/5 * * * *"]
