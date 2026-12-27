@@ -250,7 +250,7 @@ TTS_VOICE_POOL_FEMALE = (
 TTS_NARRATOR_VOICE = os.environ.get('TTS_NARRATOR_VOICE', 'zh-CN-YunyangNeural')
 TTS_FALLBACK_VOICE = os.environ.get('TTS_DEFAULT_VOICE', 'zh-CN-YunxiNeural')
 TTS_GAP_SECONDS = float(os.environ.get('TTS_GAP_SECONDS', '0.12'))
-TTS_CACHE_VERSION = 'v2'
+TTS_CACHE_VERSION = 'v3'
 TTS_MAX_SPEEDUP = float(os.environ.get('TTS_MAX_SPEEDUP', '1.25'))
 TTS_SAMPLE_RATE = 48000
 TTS_CHANNELS = 2
@@ -443,6 +443,35 @@ def _synth_line_wav(text, voice, rate, pitch, volume, out_path, tag='line'):
         except OSError:
             pass
 
+def _trim_silence(src, out_path, threshold='-45dB', keep=0.02):
+    """去掉 edge-tts 片段首尾静音（保留极短间隔），避免把静音计入台词时长导致误加速/截断。"""
+    af = (
+        f'silenceremove=start_periods=1:start_duration=0:start_threshold={threshold}:start_silence={keep},'
+        f'areverse,'
+        f'silenceremove=start_periods=1:start_duration=0:start_threshold={threshold}:start_silence={keep},'
+        f'areverse'
+    )
+    cmd = ['ffmpeg', '-nostdin', '-y', '-v', 'error', '-i', src, '-af', af,
+           '-ar', str(TTS_SAMPLE_RATE), '-ac', str(TTS_CHANNELS), '-c:a', 'pcm_s16le', out_path]
+    r = _tts_run(cmd)
+    if not r or r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 44:
+        print(f"  TTS warning: silence trim failed, using raw line: {(r.stderr if r else '')[:200]}")
+        return False
+    return True
+
+def _synth_clean_line(text, voice, rate, pitch, volume, out_path, tag):
+    """合成单句并去除首尾静音，返回 (wav_path, duration)；失败返回 (None, 0.0)。"""
+    raw_path = out_path + '.raw.wav'
+    if not _synth_line_wav(text, voice, rate, pitch, volume, raw_path, tag):
+        return None, 0.0
+    if _trim_silence(raw_path, out_path):
+        try:
+            os.remove(raw_path)
+        except OSError:
+            pass
+        return out_path, _wav_duration(out_path)
+    return raw_path, _wav_duration(raw_path)
+
 def _tempo_wav(src, out_path, speedup=1.0):
     """对单句 WAV 做 atempo 变速（不改变音高），输出 48kHz 双声道 PCM WAV。"""
     filters = _atempo_chain(speedup)
@@ -569,15 +598,20 @@ def build_tts_audio(shot_index, specs, shot_duration, tag):
         for i, spec in enumerate(clean):
             offset = spec['offset']
             next_off = clean[i + 1]['offset'] if i + 1 < len(clean) else target
+            # 可用时长 = 到下一句开始或镜头末尾为止。whisper duration 只作参考，
+            # 不因它偏短而截断台词；只有自然语速放不下时才在上限内提速。
             available = max(0.05, min(target, next_off) - offset)
-            desired = spec['duration'] if spec['duration'] > 0 else available
-            slot = _clamp_num(min(desired, available), 0.05, max(0.05, target - offset))
+            slot = _clamp_num(available, 0.05, max(0.05, target - offset))
+            whisper_dur = spec['duration']
 
             base_path = os.path.join(work_dir, f'line_{i}_base.wav')
-            if not _synth_line_wav(spec['text'], spec['voice'], spec['rate'], spec['pitch'], spec['volume'], base_path, f'line_{i}'):
+            base_clean, natural_dur = _synth_clean_line(
+                spec['text'], spec['voice'], spec['rate'], spec['pitch'], spec['volume'],
+                base_path, f'line_{i}')
+            if not base_clean:
                 print(f"  Shot {shot_index}: TTS synthesis failed for line {i} ({spec['speaker']}: {spec['text'][:20]})")
                 return None
-            natural_dur = _wav_duration(base_path)
+            base_path = base_clean
             line_path = base_path
             line_dur = natural_dur
             rate_used = spec['rate']
@@ -593,12 +627,13 @@ def build_tts_audio(shot_index, specs, shot_duration, tag):
                 if new_rate_pct > base_rate + 0.5:
                     rate_used = f"{new_rate_pct:+.0f}%"
                     fast_path = os.path.join(work_dir, f'line_{i}_fast.wav')
-                    if _synth_line_wav(spec['text'], spec['voice'], rate_used, spec['pitch'], spec['volume'], fast_path, f'line_{i}_fast'):
-                        fast_dur = _wav_duration(fast_path)
-                        if fast_dur > 0 and fast_dur < natural_dur:
-                            line_path, line_dur = fast_path, fast_dur
-                            edge_speed = natural_dur / fast_dur
-                            print(f"  Shot {shot_index}: line {i} [{spec['speaker']}] natural={natural_dur:.3f}s slot={slot:.3f}s rate {spec['rate']}->{rate_used} -> {line_dur:.3f}s")
+                    fast_clean, fast_dur = _synth_clean_line(
+                        spec['text'], spec['voice'], rate_used, spec['pitch'], spec['volume'],
+                        fast_path, f'line_{i}_fast')
+                    if fast_clean and fast_dur > 0 and fast_dur < natural_dur:
+                        line_path, line_dur = fast_clean, fast_dur
+                        edge_speed = natural_dur / fast_dur
+                        print(f"  Shot {shot_index}: line {i} [{spec['speaker']}] natural={natural_dur:.3f}s available={slot:.3f}s rate {spec['rate']}->{rate_used} -> {line_dur:.3f}s")
 
                 # 剩余额度用 atempo 补齐，但总倍速不超过 TTS_MAX_SPEEDUP
                 if line_dur > slot * 1.005:
@@ -617,9 +652,9 @@ def build_tts_audio(shot_index, specs, shot_duration, tag):
                 if _trim_wav(line_path, trim_path, slot):
                     line_path = trim_path
                     line_dur = _wav_duration(line_path)
-                print(f"  WARNING: Shot {shot_index} line {i} [{spec['speaker']}] '{spec['text'][:20]}' still {line_dur:.3f}s > slot {slot:.3f}s after speedup cap {TTS_MAX_SPEEDUP:.2f}x; trimmed to slot")
+                print(f"  WARNING: Shot {shot_index} line {i} [{spec['speaker']}] '{spec['text'][:20]}' still {line_dur:.3f}s > available {slot:.3f}s after speedup cap {TTS_MAX_SPEEDUP:.2f}x; trimmed to available")
             else:
-                print(f"  Shot {shot_index}: line {i} [{spec['speaker']}] '{spec['text'][:20]}' natural={natural_dur:.3f}s final={line_dur:.3f}s offset={offset:.3f}s slot={slot:.3f}s")
+                print(f"  Shot {shot_index}: line {i} [{spec['speaker']}] '{spec['text'][:20]}' natural={natural_dur:.3f}s final={line_dur:.3f}s offset={offset:.3f}s available={slot:.3f}s whisper={whisper_dur:.3f}s")
 
             items.append((line_path, offset))
 
